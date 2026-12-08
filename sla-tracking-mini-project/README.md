@@ -108,6 +108,12 @@ cd sla-tracking-mini-project
 
 ### 2. Backend setup
 
+From the project root, enter the backend directory:
+
+```bash
+cd backend
+```
+
 Create and activate a virtual environment:
 
 ```bash
@@ -158,14 +164,20 @@ http://127.0.0.1:8000/docs
 
 ### 3. Frontend setup
 
-Open another terminal:
+From the project root, open another terminal and enter the frontend directory:
 
 ```bash
 cd frontend
 npm install
 ```
 
-Create a `.env` file if required:
+Create a `.env` file from the example if required:
+
+```powershell
+copy .env.example .env
+```
+
+The example uses:
 
 ```env
 VITE_API_URL=http://localhost:8000
@@ -187,7 +199,7 @@ http://localhost:5173
 
 ### Backend tests
 
-From the backend directory or the repository root, use the appropriate project configuration:
+From the `backend/` directory:
 
 ```bash
 pytest -q
@@ -195,17 +207,23 @@ pytest -q
 
 ### Frontend build
 
+From the `frontend/` directory:
+
 ```bash
 npm run build
 ```
 
 ### Frontend lint
 
+From the `frontend/` directory:
+
 ```bash
 npm run lint
 ```
 
 ### Playwright E2E test
+
+From the `frontend/` directory, with the backend and frontend servers running:
 
 ```bash
 npx playwright test e2e/sla.spec.ts
@@ -217,13 +235,13 @@ The implementation was verified with:
 
 | Verification | Result |
 |---|---|
-| Backend tests | 93 passed |
+| Backend tests | 59 passed |
 | Frontend build | Passed |
 | Frontend lint | Passed with 2 pre-existing warnings |
 | Playwright E2E | 1 passed |
 | Migration upgrade/downgrade | Passed on copied SQLite database |
 
-The real project database was not modified during migration verification.
+The backend count covers the 31 API tests and 28 SLA unit tests included in this repository. The real project database was not modified during migration verification.
 
 ## API Endpoints
 
