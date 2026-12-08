@@ -1,0 +1,17 @@
+---
+description: FastAPI backend conventions for ticket_api
+globs: ticket_api/**/*.py
+alwaysApply: false
+---
+
+# Backend FastAPI Conventions
+
+- Follow the existing FastAPI project structure.
+- Keep API routes in `ticket_api/main.py`.
+- Define database models in `ticket_api/models.py`.
+- Define Pydantic schemas in `ticket_api/schemas.py`.
+- Keep authentication in `ticket_api/auth.py`.
+- Use type hints on every function and keep functions small.
+- Follow the existing SQLAlchemy and error-handling patterns.
+- Add or update relevant backend tests for every behavior change.
+- Use the existing SLA helpers in `ticket_api/sla.py` instead of duplicating SLA logic.

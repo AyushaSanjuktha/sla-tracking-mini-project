@@ -1,0 +1,16 @@
+---
+description: React and TypeScript conventions for the ticket UI
+globs: Day11/ticket-ui/**/*.tsx
+alwaysApply: false
+---
+
+# Frontend React Conventions
+
+- Follow the existing React and TypeScript conventions.
+- Keep reusable components in `src/components/`.
+- Keep page-level components in `src/pages/`.
+- Keep application routes in `src/App.tsx`.
+- Make API calls through `src/api/client.ts`.
+- Avoid `any` and hard-coded API URLs.
+- Include loading, empty, and error states where needed.
+- Use accessible labels and semantic HTML.

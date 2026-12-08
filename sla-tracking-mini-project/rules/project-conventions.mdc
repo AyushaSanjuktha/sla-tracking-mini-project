@@ -1,0 +1,14 @@
+---
+description: Project-wide conventions for specification-driven work
+alwaysApply: true
+---
+
+# Project Conventions
+
+- Follow the approved specification, plan, and task list before making changes.
+- Make only the changes necessary to complete the approved task.
+- Preserve existing project functionality and behavior.
+- Do not install dependencies without explicit approval.
+- Review every change and report test results accurately.
+- Prefer simple, readable, and maintainable code.
+- Never overwrite unrelated existing changes.
