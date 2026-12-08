@@ -27,7 +27,7 @@ The following verification steps were performed:
 
 | Verification | Result |
 |---|---|
-| Backend test suite | 93 passed |
+| Backend test suite | 59 passed |
 | Frontend production build | Passed |
 | Frontend lint | Passed with 2 pre-existing warnings |
 | Playwright E2E test | 1 passed |
