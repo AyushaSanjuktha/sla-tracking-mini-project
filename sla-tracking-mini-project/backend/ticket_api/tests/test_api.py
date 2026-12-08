@@ -1,0 +1,820 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from ticket_api.db import Base, get_db
+from ticket_api.main import app
+from ticket_api.models import Ticket, User
+
+
+@pytest.fixture
+def client():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    TestingSessionLocal = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
+
+
+def create_user(client):
+    response = client.post(
+        "/users",
+        json={"name": "Ayusha", "email": "ayusha@example.com"},
+    )
+    return response.json()["id"]
+
+
+def create_user(client):
+    client.post(
+        "/users",
+        json={
+            "name": "Ayusha",
+            "email": "ayusha@example.com",
+            "password": "Ayusha@123",
+        },
+    )
+
+    login = client.post(
+        "/token",
+        data={
+            "username": "ayusha@example.com",
+            "password": "Ayusha@123",
+        },
+    )
+
+    token = login.json()["access_token"]
+    client.headers.update({"Authorization": f"Bearer {token}"})
+
+    return 1
+
+
+def _utc_naive_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _update_ticket(ticket_id: int, **values: object) -> None:
+    generator = app.dependency_overrides[get_db]()
+    db = next(generator)
+    try:
+        ticket = db.get(Ticket, ticket_id)
+        for name, value in values.items():
+            setattr(ticket, name, value)
+        db.commit()
+    finally:
+        generator.close()
+
+
+def _promote_to_agent(email: str) -> None:
+    generator = app.dependency_overrides[get_db]()
+    db = next(generator)
+    try:
+        user = db.query(User).filter_by(email=email).first()
+        user.role = "agent"
+        db.commit()
+    finally:
+        generator.close()
+
+
+def _register_and_login(
+    client: TestClient,
+    email: str,
+    password: str,
+) -> None:
+    client.post(
+        "/users",
+        json={"name": email, "email": email, "password": password},
+    )
+    login = client.post(
+        "/token",
+        data={"username": email, "password": password},
+    )
+    client.headers.update(
+        {"Authorization": f"Bearer {login.json()['access_token']}"}
+    )
+
+
+def test_duplicate_email(client):
+    create_user(client)
+
+    response = client.post(
+        "/users",
+        json={"name": "Ayusha", "email": "ayusha@example.com", "password": "Ayusha@123",},
+    )
+
+    assert response.status_code == 409
+    assert response.headers["content-type"].startswith(
+        "application/problem+json"
+    )
+
+
+def test_create_ticket(client):
+    user_id = create_user(client)
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "Login issue",
+            "description": "Unable to log in",
+            "priority": "high"
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "open"
+    assert response.json()["priority"] == "high"
+
+
+def test_ticket_not_found(client):
+    create_user(client)
+    response = client.get("/tickets/999")
+    assert response.status_code == 404
+
+
+def test_invalid_ticket_status(client):
+    user_id = create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Network issue",
+            "description": "Wi-Fi is not working" },
+    ).json()
+
+    response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"status": "closed"},
+    )
+
+    assert response.status_code == 409
+
+
+def test_list_tickets(client):
+    user_id = create_user(client)
+
+    for number in range(3):
+        client.post(
+            "/tickets",
+            json={
+                "title": f"Issue {number}",
+                "description": "Test issue"
+            },
+        )
+
+    response = client.get("/tickets?limit=2&offset=0")
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 3
+    assert len(response.json()["items"]) == 2
+
+
+def test_create_and_list_comments(client):
+    user_id = create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Payment issue",
+            "description": "Payment failed"
+        },
+    ).json()
+
+    response = client.post(
+        f"/tickets/{ticket['id']}/comments",
+        json={
+            "body": "I am checking this issue.",
+        },
+    )
+
+    assert response.status_code == 201
+
+    comments = client.get(
+        f"/tickets/{ticket['id']}/comments"
+    )
+
+    assert comments.status_code == 200
+    assert len(comments.json()) == 1
+def test_sql_injection_input_is_treated_as_text(client):
+    user_id = create_user(client)
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "' OR 1=1 --",
+            "description": "Testing SQL injection protection",
+            "user_id": user_id,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["title"] == "' OR 1=1 --"
+
+def test_invalid_ticket_input(client):
+    user_id = create_user(client)
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "",
+            "description": "Testing invalid input",
+            "priority": "urgent"
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.headers["content-type"].startswith(
+        "application/problem+json"
+    )
+def test_unauthorized_access(client):
+    response = client.get("/tickets")
+
+    assert response.status_code == 401
+def test_employee_cannot_access_another_users_ticket(client):
+    create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Private issue",
+            "description": "This belongs to another user",
+        },
+    ).json()
+
+    # Create another user
+    client.headers.clear()
+
+    client.post(
+        "/users",
+        json={
+            "name": "Another User",
+            "email": "another@example.com",
+            "password": "Another@123",
+        },
+    )
+
+    login = client.post(
+        "/token",
+        data={
+            "username": "another@example.com",
+            "password": "Another@123",
+        },
+    )
+
+    client.headers.update({
+        "Authorization": f"Bearer {login.json()['access_token']}"
+    })
+
+    response = client.get(f"/tickets/{ticket['id']}")
+
+    assert response.status_code == 404
+def test_employee_cannot_assign_ticket(client):
+    create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Network issue",
+            "description": "Wi-Fi is not working",
+        },
+    ).json()
+
+    response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"assignee_id": 1},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Employees cannot assign tickets"
+
+
+def test_agent_can_access_all_tickets(client):
+    # Employee creates a ticket
+    create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Employee issue",
+            "description": "Testing agent access",
+        },
+    ).json()
+
+    # Register a second user
+    client.post(
+        "/users",
+        json={
+            "name": "Agent",
+            "email": "agent@example.com",
+            "password": "AgentPass123",
+        },
+    )
+
+    # Log in as the second user
+    login_response = client.post(
+        "/token",
+        data={
+            "username": "agent@example.com",
+            "password": "AgentPass123",
+        },
+    )
+
+    token = login_response.json()["access_token"]
+
+    # Change the second user's role to agent in the test database
+    from ticket_api.models import User
+    from ticket_api.db import get_db
+
+    db_generator = app.dependency_overrides[get_db]()
+    db = next(db_generator)
+
+    agent = db.get(User, 2)
+    agent.role = "agent"
+    db.commit()
+    db_generator.close()
+
+    client.headers["Authorization"] = f"Bearer {token}"
+
+    # Agent accesses the employee's ticket
+    response = client.get(f"/tickets/{ticket['id']}")
+
+    assert response.status_code == 200
+
+def test_comment_uses_logged_in_user_id(client):
+    user_id = create_user(client)
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "title": "Payment issue",
+            "description": "Payment failed",
+        },
+    ).json()
+
+    response = client.post(
+        f"/tickets/{ticket['id']}/comments",
+        json={
+            "body": "I am checking this issue.",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["user_id"] == user_id
+def test_invalid_login_credentials(client):
+    client.post(
+        "/users",
+        json={
+            "name": "Test User",
+            "email": "test@example.com",
+            "password": "TestPass123",
+        },
+    )
+
+    response = client.post(
+        "/token",
+        data={
+            "username": "test@example.com",
+            "password": "WrongPass123",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Incorrect email or password"
+def test_jwt_token_contains_user_details(client):
+    create_user(client)
+
+    from ticket_api.auth import SECRET_KEY, ALGORITHM
+    import jwt
+
+    token = client.headers["Authorization"].replace("Bearer ", "")
+
+    payload = jwt.decode(
+        token,
+        SECRET_KEY,
+        algorithms=[ALGORITHM],
+    )
+
+    assert payload["sub"] == "1"
+    assert payload["role"] == "employee"
+    assert "exp" in payload
+def test_ticket_description_too_long(client):
+    create_user(client)
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "Long description",
+            "description": "A" * 5001,
+        },
+    )
+
+    assert response.status_code == 422
+def test_login_rate_limit(client):
+    for attempt in range(6):
+        response = client.post(
+            "/token",
+            data={
+                "username": "limit-test@example.com",
+                "password": "WrongPass123",
+            },
+        )
+
+        if attempt < 5:
+            assert response.status_code == 401
+        else:
+            assert response.status_code == 429
+def test_inactive_user_cannot_login_or_access_tickets(client):
+    create_user(client)
+
+    from ticket_api.models import User
+
+    db_generator = app.dependency_overrides[get_db]()
+    db = next(db_generator)
+
+    user = db.query(User).filter_by(email="ayusha@example.com").first()
+    user.is_active = False
+    db.commit()
+    db_generator.close()
+
+    login = client.post(
+        "/token",
+        data={
+            "username": "ayusha@example.com",
+            "password": "Ayusha@123",
+        },
+    )
+    assert login.status_code == 401
+
+    response = client.get("/tickets")
+    assert response.status_code == 401
+
+
+def _create_ticket(
+    client: TestClient,
+    title: str = "SLA ticket",
+    priority: str = "medium",
+) -> dict:
+    response = client.post(
+        "/tickets",
+        json={
+            "title": title,
+            "description": "SLA test ticket",
+            "priority": priority,
+        },
+    )
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_creation_returns_sla_timestamps_for_every_priority(client):
+    create_user(client)
+
+    targets = {"high": 4, "medium": 24, "low": 72}
+
+    for priority, hours in targets.items():
+        payload = _create_ticket(client, priority=priority)
+        created_at = datetime.fromisoformat(payload["created_at"])
+        due_at = datetime.fromisoformat(payload["due_at"])
+
+        assert created_at.utcoffset() == timedelta(0)
+        assert due_at.utcoffset() == timedelta(0)
+        assert due_at - created_at == timedelta(hours=hours)
+
+
+def test_priority_change_recalculates_low_to_high(client):
+    create_user(client)
+    ticket = _create_ticket(client, priority="low")
+    created_at = _utc_naive_now() - timedelta(hours=1)
+
+    _update_ticket(
+        ticket["id"],
+        created_at=created_at,
+        due_at=created_at + timedelta(hours=72),
+    )
+
+    response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"priority": "high"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert datetime.fromisoformat(payload["created_at"]) == created_at.replace(
+        tzinfo=timezone.utc
+    )
+    assert datetime.fromisoformat(payload["due_at"]) == (
+        created_at + timedelta(hours=4)
+    ).replace(tzinfo=timezone.utc)
+
+
+def test_priority_change_recalculates_high_to_medium(client):
+    create_user(client)
+    ticket = _create_ticket(client, priority="high")
+    created_at = _utc_naive_now() - timedelta(hours=1)
+
+    _update_ticket(
+        ticket["id"],
+        created_at=created_at,
+        due_at=created_at + timedelta(hours=4),
+    )
+
+    response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"priority": "medium"},
+    )
+
+    assert response.status_code == 200
+    assert datetime.fromisoformat(response.json()["due_at"]) == (
+        created_at + timedelta(hours=24)
+    ).replace(tzinfo=timezone.utc)
+
+
+def test_old_ticket_can_become_immediately_overdue_after_priority_change(client):
+    create_user(client)
+    ticket = _create_ticket(client, priority="low")
+    created_at = _utc_naive_now() - timedelta(hours=48)
+
+    _update_ticket(
+        ticket["id"],
+        created_at=created_at,
+        due_at=created_at + timedelta(hours=72),
+    )
+
+    response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"priority": "high"},
+    )
+
+    assert response.status_code == 200
+
+    overdue = client.get("/tickets?overdue=true")
+    assert [item["id"] for item in overdue.json()["items"]] == [ticket["id"]]
+
+
+def test_overdue_filter_excludes_resolved_tickets(client):
+    create_user(client)
+    now = _utc_naive_now()
+
+    overdue_ticket = _create_ticket(client, title="Overdue")
+    _update_ticket(
+        overdue_ticket["id"],
+        created_at=now - timedelta(hours=5),
+        due_at=now - timedelta(hours=1),
+    )
+
+    future_ticket = _create_ticket(client, title="Future")
+    _update_ticket(
+        future_ticket["id"],
+        created_at=now,
+        due_at=now + timedelta(hours=4),
+    )
+
+    resolved_ticket = _create_ticket(client, title="Resolved overdue")
+    _update_ticket(
+        resolved_ticket["id"],
+        status="resolved",
+        created_at=now - timedelta(hours=5),
+        due_at=now - timedelta(hours=1),
+    )
+
+    overdue = client.get("/tickets?overdue=true")
+    assert [item["id"] for item in overdue.json()["items"]] == [
+        overdue_ticket["id"]
+    ]
+
+    non_overdue = client.get("/tickets?overdue=false")
+    assert {item["id"] for item in non_overdue.json()["items"]} == {
+        future_ticket["id"],
+        resolved_ticket["id"],
+    }
+
+
+def test_ticket_due_exactly_now_is_not_overdue(client, monkeypatch):
+    create_user(client)
+    frozen = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    naive_frozen = frozen.replace(tzinfo=None)
+    monkeypatch.setattr("ticket_api.main.utc_now", lambda: frozen)
+
+    ticket = _create_ticket(client)
+    _update_ticket(
+        ticket["id"],
+        created_at=naive_frozen - timedelta(hours=4),
+        due_at=naive_frozen,
+    )
+
+    response = client.get("/tickets?overdue=true")
+    assert response.json()["total"] == 0
+
+
+def test_overdue_filter_combines_with_filters_and_total(client):
+    create_user(client)
+    now = _utc_naive_now()
+    past = now - timedelta(hours=1)
+
+    high_overdue = _create_ticket(client, title="High overdue", priority="high")
+    _update_ticket(high_overdue["id"], due_at=past)
+
+    medium_overdue = _create_ticket(
+        client, title="Medium overdue", priority="medium"
+    )
+    _update_ticket(medium_overdue["id"], due_at=past)
+
+    high_in_progress = _create_ticket(
+        client, title="High in progress", priority="high"
+    )
+    _update_ticket(high_in_progress["id"], status="in_progress", due_at=past)
+
+    high_future = _create_ticket(client, title="High future", priority="high")
+    _update_ticket(high_future["id"], due_at=now + timedelta(hours=4))
+
+    high_overdue_only = client.get("/tickets?overdue=true&priority=high")
+    assert {item["id"] for item in high_overdue_only.json()["items"]} == {
+        high_overdue["id"],
+        high_in_progress["id"],
+    }
+
+    open_high_overdue = client.get(
+        "/tickets?overdue=true&priority=high&status=open"
+    )
+    assert [item["id"] for item in open_high_overdue.json()["items"]] == [
+        high_overdue["id"]
+    ]
+
+    paginated = client.get("/tickets?overdue=true&limit=1&offset=0")
+    assert paginated.json()["total"] == 3
+    assert len(paginated.json()["items"]) == 1
+
+
+def test_overdue_filter_combines_with_assignee_id(client):
+    create_user(client)
+    _register_and_login(client, "agent-sla@example.com", "AgentPass123")
+    _promote_to_agent("agent-sla@example.com")
+
+    generator = app.dependency_overrides[get_db]()
+    db = next(generator)
+    try:
+        agent = db.query(User).filter_by(email="agent-sla@example.com").first()
+        agent_id = agent.id
+    finally:
+        generator.close()
+
+    now = _utc_naive_now()
+    assigned = _create_ticket(client, title="Assigned")
+    _update_ticket(
+        assigned["id"],
+        assignee_id=agent_id,
+        due_at=now - timedelta(hours=1),
+    )
+    unassigned = _create_ticket(client, title="Unassigned")
+    _update_ticket(unassigned["id"], due_at=now - timedelta(hours=1))
+
+    _register_and_login(client, "agent-sla@example.com", "AgentPass123")
+    response = client.get(f"/tickets?overdue=true&assignee_id={agent_id}")
+
+    assert [item["id"] for item in response.json()["items"]] == [
+        assigned["id"]
+    ]
+
+
+def test_dashboard_counts_only_open_for_open_fields(client):
+    create_user(client)
+    _create_ticket(client, title="Open", priority="medium")
+
+    in_progress = _create_ticket(client, title="In progress", priority="high")
+    _update_ticket(in_progress["id"], status="in_progress")
+
+    resolved = _create_ticket(client, title="Resolved", priority="high")
+    _update_ticket(resolved["id"], status="resolved")
+
+    response = client.get("/dashboard/sla")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["open_count"] == 1
+    assert payload["open_by_priority"] == {"low": 0, "medium": 1, "high": 0}
+
+
+def test_dashboard_scope_for_employee_and_agent(client):
+    create_user(client)
+    _create_ticket(client, title="Employee one ticket")
+
+    _register_and_login(client, "employee-two@example.com", "Password123")
+    _create_ticket(client, title="Employee two ticket")
+
+    employee_dashboard = client.get("/dashboard/sla")
+    assert employee_dashboard.json()["open_count"] == 1
+
+    _promote_to_agent("employee-two@example.com")
+
+    agent_dashboard = client.get("/dashboard/sla")
+    assert agent_dashboard.json()["open_count"] == 2
+
+
+def test_dashboard_due_soon_boundaries_are_inclusive(client, monkeypatch):
+    create_user(client)
+    frozen = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    naive_frozen = frozen.replace(tzinfo=None)
+    monkeypatch.setattr("ticket_api.main.utc_now", lambda: frozen)
+
+    due_now = _create_ticket(client, title="Due now", priority="high")
+    _update_ticket(
+        due_now["id"],
+        created_at=naive_frozen,
+        due_at=naive_frozen,
+    )
+
+    due_in_four_hours = _create_ticket(
+        client, title="Due in four hours", priority="high"
+    )
+    _update_ticket(
+        due_in_four_hours["id"],
+        status="in_progress",
+        created_at=naive_frozen,
+        due_at=naive_frozen + timedelta(hours=4),
+    )
+
+    closed_later = _create_ticket(client, title="Closed later", priority="high")
+    _update_ticket(
+        closed_later["id"],
+        status="closed",
+        created_at=naive_frozen,
+        due_at=naive_frozen + timedelta(hours=5),
+    )
+
+    resolved_now = _create_ticket(
+        client, title="Resolved now", priority="high"
+    )
+    _update_ticket(
+        resolved_now["id"],
+        status="resolved",
+        created_at=naive_frozen,
+        due_at=naive_frozen,
+    )
+
+    payload = client.get("/dashboard/sla").json()
+
+    assert payload["open_count"] == 1
+    assert payload["overdue_count"] == 0
+    assert payload["due_soon_count"] == 2
+    assert payload["open_by_priority"] == {"low": 0, "medium": 0, "high": 1}
+
+
+def test_dashboard_excludes_resolved_and_closed_from_sla_counts(
+    client, monkeypatch
+):
+    create_user(client)
+    frozen = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    naive_frozen = frozen.replace(tzinfo=None)
+    monkeypatch.setattr("ticket_api.main.utc_now", lambda: frozen)
+
+    resolved = _create_ticket(client, title="Resolved overdue")
+    _update_ticket(
+        resolved["id"],
+        status="resolved",
+        created_at=naive_frozen - timedelta(hours=5),
+        due_at=naive_frozen - timedelta(hours=1),
+    )
+
+    closed = _create_ticket(client, title="Closed due soon")
+    _update_ticket(
+        closed["id"],
+        status="closed",
+        created_at=naive_frozen,
+        due_at=naive_frozen,
+    )
+
+    payload = client.get("/dashboard/sla").json()
+
+    assert payload["overdue_count"] == 0
+    assert payload["due_soon_count"] == 0
+
+
+def test_dashboard_requires_authentication(client):
+    response = client.get("/dashboard/sla")
+    assert response.status_code == 401
