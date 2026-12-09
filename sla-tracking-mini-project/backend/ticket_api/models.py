@@ -27,6 +27,7 @@ class Ticket(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")
     priority: Mapped[str] = mapped_column(String(10), nullable=False, default="medium")
+    category: Mapped[str] = mapped_column(String(20), nullable=False, default="other")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     due_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
@@ -38,6 +39,28 @@ class Ticket(Base):
         back_populates="ticket",
         cascade="all, delete-orphan",
     )
+
+
+class TicketAISuggestion(Base):
+    __tablename__ = "ticket_ai_suggestions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ticket_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tickets.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"), nullable=False, index=True
+    )
+    suggested_category: Mapped[str] = mapped_column(String(20), nullable=False)
+    suggested_priority: Mapped[str] = mapped_column(String(10), nullable=False)
+    final_category: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    final_priority: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    category_accepted: Mapped[bool | None] = mapped_column(nullable=True)
+    priority_accepted: Mapped[bool | None] = mapped_column(nullable=True)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class Comment(Base):

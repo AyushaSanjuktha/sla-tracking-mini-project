@@ -88,6 +88,13 @@ def _timeout_ms() -> int:
     return timeout_ms
 
 
+def validate_config() -> None:
+    """Validate Gemini environment configuration without making a request."""
+    _require_api_key()
+    _model_name()
+    _timeout_ms()
+
+
 def _create_client(api_key: str, timeout_ms: int) -> genai.Client:
     return genai.Client(
         api_key=api_key,

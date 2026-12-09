@@ -3,10 +3,12 @@ from time import monotonic
 from fastapi.security import OAuth2PasswordRequestForm
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ticket_api import chat, llm, suggestions
 from ticket_api.db import get_db
 from ticket_api.errors import (
     ConflictError,
@@ -14,7 +16,8 @@ from ticket_api.errors import (
     NotFoundError,
     register_exception_handlers,
 )
-from ticket_api.models import Comment, Ticket, User
+from ticket_api.llm_http import llm_error_to_http
+from ticket_api.models import Comment, Ticket, TicketAISuggestion, User
 from ticket_api.sla import (
     ACTIVE_TICKET_STATUSES,
     DUE_SOON_WINDOW,
@@ -24,6 +27,7 @@ from ticket_api.sla import (
     utc_now,
 )
 from ticket_api.schemas import (
+    ChatRequest,
     CommentCreate,
     CommentRead,
     PriorityCounts,
@@ -33,6 +37,8 @@ from ticket_api.schemas import (
     TicketPriority,
     TicketRead,
     TicketStatus,
+    TicketSuggestionRead,
+    TicketSuggestRequest,
     TicketUpdate,
     UserCreate,
     UserRead,
@@ -180,6 +186,7 @@ def create_ticket(
         title=payload.title,
         description=payload.description,
         priority=payload.priority.value,
+        category=payload.category.value,
         created_at=created_at,
         due_at=due_at,
         user_id=current_user.id,
@@ -188,9 +195,91 @@ def create_ticket(
     )
 
     db.add(ticket)
+
+    if payload.suggestion_id is not None:
+        suggestion = db.get(TicketAISuggestion, payload.suggestion_id)
+
+        if suggestion is None or suggestion.user_id != current_user.id:
+            raise NotFoundError(
+                f"AI suggestion {payload.suggestion_id} not found"
+            )
+
+        if suggestion.ticket_id is not None:
+            raise ConflictError("AI suggestion has already been used")
+
+        db.flush()
+        suggestion.ticket_id = ticket.id
+        suggestion.final_category = ticket.category
+        suggestion.final_priority = ticket.priority
+        suggestion.category_accepted = (
+            suggestion.suggested_category == ticket.category
+        )
+        suggestion.priority_accepted = (
+            suggestion.suggested_priority == ticket.priority
+        )
+
     db.commit()
     db.refresh(ticket)
     return ticket
+
+
+@app.post("/tickets/suggest", response_model=TicketSuggestionRead)
+def suggest_ticket(
+    payload: TicketSuggestRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> TicketSuggestionRead:
+    try:
+        suggestion = suggestions.suggest_ticket_fields(
+            payload.title,
+            payload.description,
+        )
+    except llm.LLMError as exc:
+        raise llm_error_to_http(exc) from exc
+
+    row = TicketAISuggestion(
+        ticket_id=None,
+        user_id=current_user.id,
+        suggested_category=suggestion.category.value,
+        suggested_priority=suggestion.priority.value,
+        final_category=None,
+        final_priority=None,
+        category_accepted=None,
+        priority_accepted=None,
+        model=suggestions.model_name(),
+        created_at=to_naive_utc(utc_now()),
+    )
+
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    return TicketSuggestionRead(
+        suggestion_id=row.id,
+        category=suggestion.category,
+        priority=suggestion.priority,
+        model=row.model,
+    )
+
+
+@app.post("/chat")
+def chat_with_assistant(
+    payload: ChatRequest,
+    current_user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    try:
+        llm.validate_config()
+    except llm.LLMConfigError as exc:
+        raise llm_error_to_http(exc) from exc
+
+    return StreamingResponse(
+        chat.stream_chat_sse(payload.messages),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/tickets", response_model=TicketList)

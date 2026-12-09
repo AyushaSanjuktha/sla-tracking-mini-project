@@ -67,6 +67,67 @@ def _raise_mapped_error(exc: BaseException, timeout_ms: int) -> NoReturn:
     raise exc
 
 
+def _require_contents(contents: list[types.Content]) -> None:
+    if not contents:
+        raise ValueError("contents must not be empty")
+
+
+def stream_contents(
+    contents: list[types.Content],
+    system_instruction: str | None = None,
+) -> Iterator[str]:
+    """Yield text chunks from Gemini for a multi-turn conversation."""
+    _require_contents(contents)
+
+    api_key = llm._require_api_key()
+    model = _model_name()
+    timeout_ms = llm._timeout_ms()
+    config = _build_config(system_instruction)
+
+    try:
+        with _create_client(api_key, timeout_ms) as client:
+            for chunk in client.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=config,
+            ):
+                text = _chunk_text(chunk)
+                if text:
+                    yield text
+    except _STREAM_EXCEPTIONS as exc:
+        _raise_mapped_error(exc, timeout_ms)
+
+
+async def stream_contents_async(
+    contents: list[types.Content],
+    system_instruction: str | None = None,
+) -> AsyncIterator[str]:
+    """Yield text chunks from Gemini for a multi-turn conversation."""
+    _require_contents(contents)
+
+    api_key = llm._require_api_key()
+    model = _model_name()
+    timeout_ms = llm._timeout_ms()
+    config = _build_config(system_instruction)
+    client = _create_client(api_key, timeout_ms)
+
+    try:
+        async with client.aio:
+            stream = await client.aio.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            async for chunk in stream:
+                text = _chunk_text(chunk)
+                if text:
+                    yield text
+    except _STREAM_EXCEPTIONS as exc:
+        _raise_mapped_error(exc, timeout_ms)
+    finally:
+        client.close()
+
+
 def stream_text(
     user_prompt: str,
     system_instruction: str | None = None,
