@@ -6,9 +6,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from ticket_api import llm
 from ticket_api.db import Base, get_db
 from ticket_api.main import app
-from ticket_api.models import Ticket, User
+from ticket_api.models import Ticket, TicketAISuggestion, User
+from ticket_api.schemas import TicketCategory, TicketPriority, TicketSuggestion
 
 
 @pytest.fixture
@@ -818,3 +820,342 @@ def test_dashboard_excludes_resolved_and_closed_from_sla_counts(
 def test_dashboard_requires_authentication(client):
     response = client.get("/dashboard/sla")
     assert response.status_code == 401
+
+
+def _suggestion_rows() -> list[dict]:
+    generator = app.dependency_overrides[get_db]()
+    db = next(generator)
+    try:
+        rows = db.query(TicketAISuggestion).order_by(TicketAISuggestion.id).all()
+        return [
+            {
+                "id": row.id,
+                "ticket_id": row.ticket_id,
+                "user_id": row.user_id,
+                "suggested_category": row.suggested_category,
+                "suggested_priority": row.suggested_priority,
+                "final_category": row.final_category,
+                "final_priority": row.final_priority,
+                "category_accepted": row.category_accepted,
+                "priority_accepted": row.priority_accepted,
+                "model": row.model,
+            }
+            for row in rows
+        ]
+    finally:
+        generator.close()
+
+
+def _patch_suggestion(
+    monkeypatch: pytest.MonkeyPatch,
+    category: str,
+    priority: str,
+) -> None:
+    def fake_suggest(_title: str, _description: str) -> TicketSuggestion:
+        return TicketSuggestion(
+            category=TicketCategory(category),
+            priority=TicketPriority(priority),
+        )
+
+    monkeypatch.setattr(
+        "ticket_api.suggestions.suggest_ticket_fields",
+        fake_suggest,
+    )
+    monkeypatch.setattr(
+        "ticket_api.suggestions.model_name",
+        lambda: "gemini-test-model",
+    )
+
+
+def _create_suggestion(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    category: str = "network",
+    priority: str = "high",
+) -> dict:
+    _patch_suggestion(monkeypatch, category, priority)
+    response = client.post(
+        "/tickets/suggest",
+        json={
+            "title": "Wi-Fi outage",
+            "description": "The whole floor cannot connect to Wi-Fi.",
+        },
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_suggest_ticket_requires_authentication(client):
+    response = client.post(
+        "/tickets/suggest",
+        json={"title": "Title", "description": "Description"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_suggest_ticket_persists_pending_row(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+
+    body = _create_suggestion(client, monkeypatch)
+
+    assert body["category"] == "network"
+    assert body["priority"] == "high"
+    assert body["model"] == "gemini-test-model"
+
+    rows = _suggestion_rows()
+    assert len(rows) == 1
+    assert rows[0]["id"] == body["suggestion_id"]
+    assert rows[0]["ticket_id"] is None
+    assert rows[0]["suggested_category"] == "network"
+    assert rows[0]["suggested_priority"] == "high"
+    assert rows[0]["final_category"] is None
+    assert rows[0]["category_accepted"] is None
+
+
+def test_suggest_ticket_rejects_blank_fields(client):
+    create_user(client)
+
+    response = client.post(
+        "/tickets/suggest",
+        json={"title": "   ", "description": "Description"},
+    )
+
+    assert response.status_code == 422
+    assert response.headers["content-type"].startswith(
+        "application/problem+json"
+    )
+
+
+def test_suggest_ticket_maps_missing_config(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    response = client.post(
+        "/tickets/suggest",
+        json={"title": "Title", "description": "Description"},
+    )
+
+    assert response.status_code == 503
+    assert "GEMINI_API_KEY" in response.json()["detail"]
+
+
+def test_create_ticket_accepts_ai_suggestion_and_logs_it(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    suggestion = _create_suggestion(client, monkeypatch, "network", "high")
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "Wi-Fi outage",
+            "description": "The whole floor cannot connect to Wi-Fi.",
+            "category": "network",
+            "priority": "high",
+            "suggestion_id": suggestion["suggestion_id"],
+        },
+    )
+
+    assert response.status_code == 201
+    ticket = response.json()
+    assert ticket["category"] == "network"
+
+    rows = _suggestion_rows()
+    assert rows[0]["ticket_id"] == ticket["id"]
+    assert rows[0]["final_category"] == "network"
+    assert rows[0]["final_priority"] == "high"
+    assert rows[0]["category_accepted"] is True
+    assert rows[0]["priority_accepted"] is True
+
+
+def test_create_ticket_records_overridden_suggestion_values(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    suggestion = _create_suggestion(client, monkeypatch, "network", "high")
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "Wi-Fi outage",
+            "description": "The whole floor cannot connect to Wi-Fi.",
+            "category": "software",
+            "priority": "low",
+            "suggestion_id": suggestion["suggestion_id"],
+        },
+    )
+
+    assert response.status_code == 201
+
+    rows = _suggestion_rows()
+    assert rows[0]["final_category"] == "software"
+    assert rows[0]["final_priority"] == "low"
+    assert rows[0]["category_accepted"] is False
+    assert rows[0]["priority_accepted"] is False
+
+
+def test_create_ticket_defaults_category_without_suggestion(
+    client,
+):
+    create_user(client)
+
+    response = client.post(
+        "/tickets",
+        json={"title": "General request", "description": "No AI suggestion."},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["category"] == "other"
+    assert _suggestion_rows() == []
+
+
+def test_create_ticket_rejects_reused_suggestion(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    suggestion = _create_suggestion(client, monkeypatch, "access", "medium")
+    payload = {
+        "title": "Access request",
+        "description": "I need access to the shared drive.",
+        "category": "access",
+        "priority": "medium",
+        "suggestion_id": suggestion["suggestion_id"],
+    }
+
+    first = client.post("/tickets", json=payload)
+    second = client.post("/tickets", json=payload)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
+def test_create_ticket_rejects_another_users_suggestion(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    suggestion = _create_suggestion(client, monkeypatch, "finance", "low")
+
+    client.headers.clear()
+    _register_and_login(client, "other@example.com", "Other@123")
+
+    response = client.post(
+        "/tickets",
+        json={
+            "title": "Finance request",
+            "description": "An invoice is missing.",
+            "category": "finance",
+            "priority": "low",
+            "suggestion_id": suggestion["suggestion_id"],
+        },
+    )
+
+    assert response.status_code == 404
+
+
+def test_chat_requires_authentication(client):
+    response = client.post(
+        "/chat",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 401
+
+
+def test_chat_rejects_invalid_conversation(client):
+    create_user(client)
+
+    empty = client.post("/chat", json={"messages": []})
+    wrong_role = client.post(
+        "/chat",
+        json={"messages": [{"role": "assistant", "content": "Hello"}]},
+    )
+
+    assert empty.status_code == 422
+    assert wrong_role.status_code == 422
+
+
+def test_chat_streams_sse_events(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+
+    async def fake_stream(
+        _contents: object,
+        _system_instruction: str | None = None,
+    ):
+        yield "Hello"
+        yield " world"
+
+    monkeypatch.setattr(
+        "ticket_api.streaming.stream_contents_async",
+        fake_stream,
+    )
+
+    response = client.post(
+        "/chat",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    body = response.text
+    assert body.count("event: delta") == 2
+    assert 'data: {"text": "Hello"}' in body
+    assert "event: done" in body
+
+
+def test_chat_missing_config_returns_503(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    response = client.post(
+        "/chat",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 503
+
+
+def test_chat_reports_midstream_error_event(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    create_user(client)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+
+    async def fake_stream(
+        _contents: object,
+        _system_instruction: str | None = None,
+    ):
+        yield "partial"
+        raise llm.LLMRateLimitError("Gemini rate limit reached.")
+
+    monkeypatch.setattr(
+        "ticket_api.streaming.stream_contents_async",
+        fake_stream,
+    )
+
+    response = client.post(
+        "/chat",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "rate limit" in response.text

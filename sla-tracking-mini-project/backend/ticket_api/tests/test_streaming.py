@@ -3,7 +3,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from google.genai import errors
+from google.genai import errors, types
 
 from ticket_api import llm, streaming
 
@@ -298,3 +298,67 @@ def test_stream_text_async_maps_timeout(
 def test_stream_text_async_rejects_empty_prompt() -> None:
     with pytest.raises(ValueError, match="user_prompt"):
         _collect_async("")
+
+
+def _contents() -> list[Any]:
+    return [
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text="Hello")],
+        )
+    ]
+
+
+def test_stream_contents_yields_chunks_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = FakeSyncModels(
+        chunks=[FakeChunk("One "), FakeChunk(None), FakeChunk("two")]
+    )
+    client = FakeClient(sync_models=models)
+    _patch_client(monkeypatch, client)
+
+    chunks = list(streaming.stream_contents(_contents()))
+
+    assert chunks == ["One ", "two"]
+    assert models.calls[0]["contents"] == _contents()
+    assert models.calls[0]["model"] == streaming.DEFAULT_MODEL
+    assert client.closed is True
+
+
+def test_stream_contents_rejects_empty_list() -> None:
+    with pytest.raises(ValueError, match="contents"):
+        list(streaming.stream_contents([]))
+
+
+def test_stream_contents_async_yields_chunks_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = FakeAsyncModels(
+        chunks=[FakeChunk("One "), FakeChunk(None), FakeChunk("two")]
+    )
+    client = FakeClient(async_models=models)
+    _patch_client(monkeypatch, client)
+
+    async def collect() -> list[str]:
+        return [
+            chunk
+            async for chunk in streaming.stream_contents_async(_contents())
+        ]
+
+    chunks = asyncio.run(collect())
+
+    assert chunks == ["One ", "two"]
+    assert models.calls[0]["contents"] == _contents()
+    assert client.aio.closed is True
+    assert client.closed is True
+
+
+def test_stream_contents_async_rejects_empty_list() -> None:
+    async def collect() -> list[str]:
+        return [
+            chunk async for chunk in streaming.stream_contents_async([])
+        ]
+
+    with pytest.raises(ValueError, match="contents"):
+        asyncio.run(collect())
