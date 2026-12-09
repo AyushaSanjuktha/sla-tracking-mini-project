@@ -70,6 +70,7 @@ function TicketListPage() {
       <nav className="ticket-list__nav">
         <Link to="/new">Create New Ticket</Link>
         <Link to="/dashboard">SLA Dashboard</Link>
+        <Link to="/chat">Ask AI</Link>
       </nav>
 
       <h2>Ticket List</h2>

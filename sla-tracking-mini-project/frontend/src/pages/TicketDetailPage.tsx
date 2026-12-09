@@ -102,6 +102,7 @@ function TicketDetailPage() {
       <h1>Ticket #{ticket.id}</h1>
       <h2>{ticket.title}</h2>
       <p>{ticket.description}</p>
+      <p>Category: {ticket.category}</p>
       <p>Priority: {ticket.priority}</p>
       <p>Status: {ticket.status.replace("_", " ")}</p>
       <p>Created: {formatDateTime(ticket.created_at)}</p>
